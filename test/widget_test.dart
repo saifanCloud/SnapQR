@@ -1,6 +1,9 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:cloud_scanner/main.dart';
 import 'package:cloud_scanner/models/scan_item.dart';
+import 'package:cloud_scanner/screens/scanner_screen.dart';
 import 'package:cloud_scanner/services/web_metadata_service.dart';
 import 'package:cloud_scanner/services/theme_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -8,6 +11,82 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+  });
+
+  group('QR Center Detection Tests', () {
+    const viewportSize = Size(400, 800);
+    const captureSize = Size(400, 800);
+    final scanWindowRect = Rect.fromCenter(
+      center: const Offset(200, 360),
+      width: 260,
+      height: 260,
+    );
+
+    test('returns true when QR code is centered inside scan box', () {
+      const centeredBarcode = Barcode(
+        rawValue: 'https://flutter.dev',
+        corners: [
+          Offset(150, 310),
+          Offset(250, 310),
+          Offset(250, 410),
+          Offset(150, 410),
+        ],
+      );
+
+      expect(
+        ScannerScreen.isBarcodeCenteredInBox(
+          barcode: centeredBarcode,
+          captureSize: captureSize,
+          viewportSize: viewportSize,
+          scanWindowRect: scanWindowRect,
+        ),
+        isTrue,
+      );
+    });
+
+    test('returns false when QR code is outside scan box', () {
+      const outsideBarcode = Barcode(
+        rawValue: 'https://flutter.dev',
+        corners: [
+          Offset(20, 40),
+          Offset(100, 40),
+          Offset(100, 120),
+          Offset(20, 120),
+        ],
+      );
+
+      expect(
+        ScannerScreen.isBarcodeCenteredInBox(
+          barcode: outsideBarcode,
+          captureSize: captureSize,
+          viewportSize: viewportSize,
+          scanWindowRect: scanWindowRect,
+        ),
+        isFalse,
+      );
+    });
+
+    test('returns false when QR code shifts partially outside scan box', () {
+      const partiallyOutsideBarcode = Barcode(
+        rawValue: 'https://flutter.dev',
+        corners: [
+          Offset(240, 310),
+          Offset(360, 310),
+          Offset(360, 410),
+          Offset(240, 410),
+        ],
+      );
+
+      expect(
+        ScannerScreen.isBarcodeCenteredInBox(
+          barcode: partiallyOutsideBarcode,
+          captureSize: captureSize,
+          viewportSize: viewportSize,
+          scanWindowRect: scanWindowRect,
+        ),
+        isFalse,
+      );
+    });
   });
 
   group('WebMetadataService Tests', () {

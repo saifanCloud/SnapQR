@@ -8,6 +8,7 @@ import '../models/scan_item.dart';
 class StorageService {
   static const String _prefsKey = 'scan_history_data';
   static const String _fileName = 'scan_history.json';
+  static const int maxHistoryItems = 5;
 
   /// Loads the scan history list from SharedPreferences (or migrates from local file).
   Future<List<ScanItem>> loadHistory() async {
@@ -20,6 +21,7 @@ class StorageService {
         if (decoded is List) {
           return decoded
               .map((item) => ScanItem.fromJson(item as Map<String, dynamic>))
+              .take(maxHistoryItems)
               .toList();
         }
       }
@@ -53,10 +55,12 @@ class StorageService {
   }
 
   /// Saves the updated list of ScanItems.
-  /// Hard-capped at 500 items to prevent unbounded storage growth.
+  /// Hard-capped at 5 items: oldest entries are automatically removed.
   Future<bool> saveHistory(List<ScanItem> history) async {
     try {
-      final capped = history.length > 500 ? history.sublist(0, 500) : history;
+      final capped = history.length > maxHistoryItems
+          ? history.sublist(0, maxHistoryItems)
+          : history;
       final serializedList = capped.map((item) => item.toJson()).toList();
       final jsonString = jsonEncode(serializedList);
 
