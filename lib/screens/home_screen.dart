@@ -8,7 +8,9 @@ import '../services/qr_image_decoder.dart';
 import '../services/storage_service.dart';
 import '../services/theme_service.dart';
 import '../services/web_metadata_service.dart';
+import '../services/gallery_permission_service.dart';
 import '../widgets/link_preview_sheet.dart';
+import 'image_crop_screen.dart';
 import 'scanner_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -58,7 +60,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     setState(() => _isLoading = true);
     final history = await _storageService.loadHistory();
     setState(() {
-      _history = history;
+      _history = history.length > 5 ? history.sublist(0, 5) : history;
       _isLoading = false;
     });
 
@@ -86,7 +88,10 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         bool updated = false;
         setState(() {
           _history = _history.map((item) {
-            if (item.url == url && (item.title == null || item.title!.isEmpty || item.title == WebMetadataService.extractHeader(url))) {
+            if (item.url == url &&
+                (item.title == null ||
+                    item.title!.isEmpty ||
+                    item.title == WebMetadataService.extractHeader(url))) {
               updated = true;
               return item.copyWith(title: title);
             }
@@ -105,6 +110,11 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
   Future<void> _startScanning() async {
+    // Ensure camera permission is requested first
+    final bool hasPermission =
+        await GalleryPermissionService.requestCameraPermission(context);
+    if (!hasPermission || !mounted) return;
+
     final result = await Navigator.of(context).push<dynamic>(
       MaterialPageRoute(builder: (context) => const ScannerScreen()),
     );
@@ -127,17 +137,46 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   Future<void> _pickAndScanGallery() async {
     try {
-      final XFile? image = await _picker.pickImage(
-        source: ImageSource.gallery,
-        maxWidth: 1920,
-        maxHeight: 1920,
-        imageQuality: 90,
-      );
+      // 1. Ensure gallery permission is requested first
+      final bool hasPermission =
+          await GalleryPermissionService.requestGalleryPermission(context);
+      if (!hasPermission) return;
+
+      XFile? image;
+      try {
+        image = await _picker.pickImage(
+          source: ImageSource.gallery,
+          maxWidth: 1920,
+          maxHeight: 1920,
+          imageQuality: 90,
+        );
+      } on PlatformException {
+        if (mounted) {
+          await GalleryPermissionService.showPermanentlyDeniedDialog(context);
+        }
+        return;
+      }
 
       if (image == null) return;
+      final XFile pickedFile = image;
 
-      final bytes = await image.readAsBytes();
-      final detected = QrImageDecoder.decodeBytes(bytes);
+      final bytes = await pickedFile.readAsBytes();
+      if (!mounted) return;
+
+      // 2. Open crop screen to frame off-center or screen-captured QR codes
+      final CropResult? cropResult = await Navigator.of(context)
+          .push<CropResult>(
+            MaterialPageRoute(
+              builder: (context) => ImageCropScreen(
+                imageBytes: bytes,
+                imagePath: pickedFile.path,
+              ),
+            ),
+          );
+
+      if (cropResult == null || !mounted) return;
+
+      final detected = QrImageDecoder.decodeBytes(cropResult.bytes);
 
       if (!mounted) return;
 
@@ -152,18 +191,27 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
           await Clipboard.setData(ClipboardData(text: val));
           _showSnackBar('Link copied to clipboard!');
           await _processScannedValue(val, shouldLaunch: false);
-        } else if (action != null) {
-          await _processScannedValue(val, shouldLaunch: false);
+        } else if (action == LinkPreviewAction.rescan) {
+          // User chose "Scan Again" -> do NOT save to history, re-open gallery picker
+          _pickAndScanGallery();
         }
       } else {
-        _showSnackBar('No QR code found in this image.', isError: true);
+        _showSnackBar(
+          cropResult.isCropped
+              ? 'No QR code found. Try cropping closer to the QR code.'
+              : 'No QR code found in this image.',
+          isError: true,
+        );
       }
     } catch (e) {
-      _showSnackBar('Failed to process gallery image.', isError: true);
+      _showSnackBar('Failed to load image.', isError: true);
     }
   }
 
-  Future<void> _processScannedValue(String scannedUrl, {required bool shouldLaunch}) async {
+  Future<void> _processScannedValue(
+    String scannedUrl, {
+    required bool shouldLaunch,
+  }) async {
     final defaultHeader = WebMetadataService.extractHeader(scannedUrl);
     final newItem = ScanItem(
       url: scannedUrl,
@@ -171,7 +219,13 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       title: defaultHeader,
     );
 
-    setState(() => _history.insert(0, newItem));
+    setState(() {
+      _history.insert(0, newItem);
+      // Hard limit history to maximum 5 items: oldest item is removed automatically
+      if (_history.length > 5) {
+        _history = _history.sublist(0, 5);
+      }
+    });
     await _storageService.saveHistory(_history);
 
     // Fetch full webpage title asynchronously if web link
@@ -203,9 +257,18 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     String sanitizedUrl = urlString.trim();
 
     final lower = sanitizedUrl.toLowerCase();
-    const blockedSchemes = ['javascript:', 'vbscript:', 'data:', 'file:', 'blob:'];
+    const blockedSchemes = [
+      'javascript:',
+      'vbscript:',
+      'data:',
+      'file:',
+      'blob:',
+    ];
     if (blockedSchemes.any((s) => lower.startsWith(s))) {
-      _showSnackBar('This URL is blocked because it contains a dangerous scheme.', isError: true);
+      _showSnackBar(
+        'This URL is blocked because it contains a dangerous scheme.',
+        isError: true,
+      );
       return;
     }
 
@@ -219,10 +282,20 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         _showSnackBar('Only http/https URLs are allowed.', isError: true);
         return;
       }
-      if (await canLaunchUrl(uri)) {
-        await launchUrl(uri, mode: LaunchMode.externalApplication);
-      } else {
-        _showSnackBar('Cannot open browser for this link.', isError: true);
+      try {
+        final launched = await launchUrl(
+          uri,
+          mode: LaunchMode.externalApplication,
+        );
+        if (!launched) {
+          await launchUrl(uri, mode: LaunchMode.platformDefault);
+        }
+      } catch (_) {
+        if (await canLaunchUrl(uri)) {
+          await launchUrl(uri);
+        } else {
+          _showSnackBar('Cannot open browser for this link.', isError: true);
+        }
       }
     } catch (e) {
       _showSnackBar('Invalid URL format.', isError: true);
@@ -276,7 +349,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             ),
           ],
         ),
-        backgroundColor: isDark ? const Color(0xFF222222) : const Color(0xFFEDEDED),
+        backgroundColor: isDark
+            ? const Color(0xFF222222)
+            : const Color(0xFFEDEDED),
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 2),
         shape: RoundedRectangleBorder(
@@ -293,9 +368,13 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
   String _formatDateTime(DateTime dt) {
     final now = DateTime.now();
-    final isToday = dt.year == now.year && dt.month == now.month && dt.day == now.day;
+    final isToday =
+        dt.year == now.year && dt.month == now.month && dt.day == now.day;
     final yesterday = now.subtract(const Duration(days: 1));
-    final isYesterday = dt.year == yesterday.year && dt.month == yesterday.month && dt.day == yesterday.day;
+    final isYesterday =
+        dt.year == yesterday.year &&
+        dt.month == yesterday.month &&
+        dt.day == yesterday.day;
 
     final hour = dt.hour.toString().padLeft(2, '0');
     final minute = dt.minute.toString().padLeft(2, '0');
@@ -306,8 +385,18 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
       return 'Yesterday · $hour:$minute';
     } else {
       const months = [
-        'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-        'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
+        'Jan',
+        'Feb',
+        'Mar',
+        'Apr',
+        'May',
+        'Jun',
+        'Jul',
+        'Aug',
+        'Sep',
+        'Oct',
+        'Nov',
+        'Dec',
       ];
       final monthName = months[dt.month - 1];
       return '${dt.day} $monthName ${dt.year} · $hour:$minute';
@@ -320,7 +409,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     return _history.where((item) {
       final urlMatch = item.url.toLowerCase().contains(q);
       final titleMatch = (item.title ?? '').toLowerCase().contains(q);
-      final derivedMatch = WebMetadataService.extractHeader(item.url).toLowerCase().contains(q);
+      final derivedMatch = WebMetadataService.extractHeader(
+        item.url,
+      ).toLowerCase().contains(q);
       return urlMatch || titleMatch || derivedMatch;
     }).toList();
   }
@@ -332,10 +423,16 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
     final filtered = _filteredHistory;
 
     final bgColor = theme.scaffoldBackgroundColor;
-    final cardColor = theme.cardTheme.color ?? (isDark ? const Color(0xFF161616) : Colors.white);
-    final borderColor = isDark ? const Color(0xFF262626) : const Color(0xFFE2E2E2);
+    final cardColor =
+        theme.cardTheme.color ??
+        (isDark ? const Color(0xFF161616) : Colors.white);
+    final borderColor = isDark
+        ? const Color(0xFF262626)
+        : const Color(0xFFE2E2E2);
     final textPrimary = isDark ? Colors.white : const Color(0xFF111111);
-    final textSecondary = isDark ? const Color(0xFF888888) : const Color(0xFF666666);
+    final textSecondary = isDark
+        ? const Color(0xFF888888)
+        : const Color(0xFF666666);
 
     return Scaffold(
       backgroundColor: bgColor,
@@ -371,7 +468,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
               decoration: BoxDecoration(
-                color: isDark ? const Color(0xFF222222) : const Color(0xFFEAEAEA),
+                color: isDark
+                    ? const Color(0xFF222222)
+                    : const Color(0xFFEAEAEA),
                 borderRadius: BorderRadius.circular(4),
                 border: Border.all(color: borderColor, width: 0.8),
               ),
@@ -390,10 +489,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
         centerTitle: false,
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(1),
-          child: Container(
-            height: 1,
-            color: borderColor,
-          ),
+          child: Container(height: 1, color: borderColor),
         ),
         actions: [
           // Theme Toggle Button (Dark / Light)
@@ -439,7 +535,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                     border: Border.all(color: borderColor, width: 1.2),
                     boxShadow: [
                       BoxShadow(
-                        color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.06),
+                        color: Colors.black.withValues(
+                          alpha: isDark ? 0.45 : 0.06,
+                        ),
                         blurRadius: 20,
                         offset: const Offset(0, 6),
                       ),
@@ -455,9 +553,14 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                             Container(
                               padding: const EdgeInsets.all(12),
                               decoration: BoxDecoration(
-                                color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.05),
+                                color: isDark
+                                    ? Colors.white10
+                                    : Colors.black.withValues(alpha: 0.05),
                                 shape: BoxShape.circle,
-                                border: Border.all(color: borderColor, width: 1),
+                                border: Border.all(
+                                  color: borderColor,
+                                  width: 1,
+                                ),
                               ),
                               child: Icon(
                                 Icons.qr_code_scanner_rounded,
@@ -503,7 +606,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                               child: GestureDetector(
                                 onTap: _startScanning,
                                 child: Container(
-                                  padding: const EdgeInsets.symmetric(vertical: 13),
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 13,
+                                  ),
                                   decoration: BoxDecoration(
                                     color: isDark ? Colors.white : Colors.black,
                                     borderRadius: BorderRadius.circular(12),
@@ -514,13 +619,17 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                                       Icon(
                                         Icons.camera_alt_rounded,
                                         size: 16,
-                                        color: isDark ? Colors.black : Colors.white,
+                                        color: isDark
+                                            ? Colors.black
+                                            : Colors.white,
                                       ),
                                       const SizedBox(width: 8),
                                       Text(
                                         'Open Camera',
                                         style: TextStyle(
-                                          color: isDark ? Colors.black : Colors.white,
+                                          color: isDark
+                                              ? Colors.black
+                                              : Colors.white,
                                           fontSize: 13,
                                           fontWeight: FontWeight.w700,
                                           letterSpacing: 0.3,
@@ -539,11 +648,16 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                               child: GestureDetector(
                                 onTap: _pickAndScanGallery,
                                 child: Container(
-                                  padding: const EdgeInsets.symmetric(vertical: 13),
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 13,
+                                  ),
                                   decoration: BoxDecoration(
                                     color: Colors.transparent,
                                     borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(color: borderColor, width: 1.2),
+                                    border: Border.all(
+                                      color: borderColor,
+                                      width: 1.2,
+                                    ),
                                   ),
                                   child: Row(
                                     mainAxisAlignment: MainAxisAlignment.center,
@@ -593,31 +707,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  Expanded(
-                    child: Container(
-                      height: 1,
-                      color: borderColor,
-                    ),
-                  ),
-                  if (_history.isNotEmpty) ...[
-                    const SizedBox(width: 10),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: isDark ? const Color(0xFF222222) : const Color(0xFFECECEC),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(color: borderColor, width: 0.8),
-                      ),
-                      child: Text(
-                        '${_history.length}',
-                        style: TextStyle(
-                          color: textPrimary,
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
+                  Expanded(child: Container(height: 1, color: borderColor)),
                 ],
               ),
             ),
@@ -630,7 +720,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                 child: Container(
                   height: 42,
                   decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF141414) : const Color(0xFFF0F0F0),
+                    color: isDark
+                        ? const Color(0xFF141414)
+                        : const Color(0xFFF0F0F0),
                     borderRadius: BorderRadius.circular(10),
                     border: Border.all(color: borderColor, width: 1),
                   ),
@@ -640,10 +732,18 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                     decoration: InputDecoration(
                       hintText: 'Search title or link...',
                       hintStyle: TextStyle(color: textSecondary, fontSize: 12),
-                      prefixIcon: Icon(Icons.search_rounded, size: 18, color: textSecondary),
+                      prefixIcon: Icon(
+                        Icons.search_rounded,
+                        size: 18,
+                        color: textSecondary,
+                      ),
                       suffixIcon: _searchQuery.isNotEmpty
                           ? IconButton(
-                              icon: Icon(Icons.close_rounded, size: 16, color: textSecondary),
+                              icon: Icon(
+                                Icons.close_rounded,
+                                size: 16,
+                                color: textSecondary,
+                              ),
                               onPressed: () {
                                 _searchController.clear();
                                 setState(() => _searchQuery = '');
@@ -670,29 +770,63 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         height: 24,
                         child: CircularProgressIndicator(
                           strokeWidth: 2,
-                          valueColor: AlwaysStoppedAnimation<Color>(textPrimary),
+                          valueColor: AlwaysStoppedAnimation<Color>(
+                            textPrimary,
+                          ),
                         ),
                       ),
                     )
                   : filtered.isEmpty
-                      ? _buildEmptyState(isDark: isDark, isSearching: _searchQuery.isNotEmpty)
-                      : ListView.separated(
-                          physics: const BouncingScrollPhysics(),
-                          padding: const EdgeInsets.fromLTRB(18, 4, 18, 24),
-                          itemCount: filtered.length,
-                          separatorBuilder: (_, _) => const SizedBox(height: 12),
-                          itemBuilder: (context, index) {
-                            return _buildHistoryCard(
-                              item: filtered[index],
-                              index: index,
-                              isDark: isDark,
-                              cardColor: cardColor,
-                              borderColor: borderColor,
-                              textPrimary: textPrimary,
-                              textSecondary: textSecondary,
-                            );
-                          },
-                        ),
+                  ? _buildEmptyState(
+                      isDark: isDark,
+                      isSearching: _searchQuery.isNotEmpty,
+                    )
+                  : ListView.separated(
+                      physics: const BouncingScrollPhysics(),
+                      padding: const EdgeInsets.fromLTRB(18, 4, 18, 24),
+                      itemCount: filtered.length,
+                      separatorBuilder: (_, _) => const SizedBox(height: 12),
+                      itemBuilder: (context, index) {
+                        return _buildHistoryCard(
+                          item: filtered[index],
+                          index: index,
+                          isDark: isDark,
+                          cardColor: cardColor,
+                          borderColor: borderColor,
+                          textPrimary: textPrimary,
+                          textSecondary: textSecondary,
+                        );
+                      },
+                    ),
+            ),
+
+            // Footer Copyright
+            Padding(
+              padding: const EdgeInsets.only(top: 8, bottom: 12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    '© ',
+                    style: TextStyle(
+                      color: textSecondary.withValues(alpha: 0.6),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Text(
+                    'SnapQR · awan & 云剑',
+                    style: TextStyle(
+                      color: textSecondary.withValues(alpha: 0.6),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      letterSpacing: 0.3,
+                    ),
+                  ),
+                ],
+              ),
             ),
           ],
         ),
@@ -763,7 +897,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                       width: 28,
                       height: 28,
                       decoration: BoxDecoration(
-                        color: isDark ? const Color(0xFF222222) : const Color(0xFFF0F0F0),
+                        color: isDark
+                            ? const Color(0xFF222222)
+                            : const Color(0xFFF0F0F0),
                         borderRadius: BorderRadius.circular(8),
                         border: Border.all(color: borderColor, width: 0.8),
                       ),
@@ -793,7 +929,10 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
 
                     // Tag Badge
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
                       decoration: BoxDecoration(
                         color: tagColor.withValues(alpha: 0.1),
                         borderRadius: BorderRadius.circular(6),
@@ -820,19 +959,20 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                 // ─── 2. LINK BELOW (MIDDLE ROW) ───────────────────────────────
                 Container(
                   width: double.infinity,
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 7,
+                  ),
                   decoration: BoxDecoration(
-                    color: isDark ? const Color(0xFF1C1C1C) : const Color(0xFFF5F5F5),
+                    color: isDark
+                        ? const Color(0xFF1C1C1C)
+                        : const Color(0xFFF5F5F5),
                     borderRadius: BorderRadius.circular(8),
                     border: Border.all(color: borderColor, width: 0.8),
                   ),
                   child: Row(
                     children: [
-                      Icon(
-                        Icons.link_rounded,
-                        size: 13,
-                        color: textSecondary,
-                      ),
+                      Icon(Icons.link_rounded, size: 13, color: textSecondary),
                       const SizedBox(width: 6),
                       Expanded(
                         child: Text(
@@ -840,7 +980,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            color: isDark ? Colors.white70 : const Color(0xFF333333),
+                            color: isDark
+                                ? Colors.white70
+                                : const Color(0xFF333333),
                             fontSize: 11.5,
                             fontFamily: 'monospace',
                             letterSpacing: -0.2,
@@ -868,10 +1010,7 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                         const SizedBox(width: 4),
                         Text(
                           _formatDateTime(item.timestamp),
-                          style: TextStyle(
-                            color: textSecondary,
-                            fontSize: 11,
-                          ),
+                          style: TextStyle(color: textSecondary, fontSize: 11),
                         ),
                       ],
                     ),
@@ -967,7 +1106,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
                       style: OutlinedButton.styleFrom(
                         padding: const EdgeInsets.symmetric(vertical: 12),
                         side: BorderSide(
-                          color: isDark ? const Color(0xFF444444) : const Color(0xFFCCCCCC),
+                          color: isDark
+                              ? const Color(0xFF444444)
+                              : const Color(0xFFCCCCCC),
                         ),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(10),
@@ -1018,7 +1159,9 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
   }
 
   Widget _buildEmptyState({required bool isDark, required bool isSearching}) {
-    final textSecondary = isDark ? const Color(0xFF888888) : const Color(0xFF666666);
+    final textSecondary = isDark
+        ? const Color(0xFF888888)
+        : const Color(0xFF666666);
 
     return Center(
       child: Padding(
@@ -1029,10 +1172,14 @@ class _HomeScreenState extends State<HomeScreen> with TickerProviderStateMixin {
             Container(
               padding: const EdgeInsets.all(18),
               decoration: BoxDecoration(
-                color: isDark ? const Color(0xFF181818) : const Color(0xFFF2F2F2),
+                color: isDark
+                    ? const Color(0xFF181818)
+                    : const Color(0xFFF2F2F2),
                 shape: BoxShape.circle,
                 border: Border.all(
-                  color: isDark ? const Color(0xFF2E2E2E) : const Color(0xFFE2E2E2),
+                  color: isDark
+                      ? const Color(0xFF2E2E2E)
+                      : const Color(0xFFE2E2E2),
                   width: 1,
                 ),
               ),
@@ -1090,7 +1237,9 @@ class _QuickIconButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final defaultColor = isDark ? Colors.white70 : Colors.black87;
-    final borderColor = isDark ? const Color(0xFF2E2E2E) : const Color(0xFFE2E2E2);
+    final borderColor = isDark
+        ? const Color(0xFF2E2E2E)
+        : const Color(0xFFE2E2E2);
     final bgColor = isDark ? const Color(0xFF1E1E1E) : const Color(0xFFEFEFEF);
 
     return Tooltip(
@@ -1106,11 +1255,7 @@ class _QuickIconButton extends StatelessWidget {
             borderRadius: BorderRadius.circular(6),
             border: Border.all(color: borderColor, width: 0.8),
           ),
-          child: Icon(
-            icon,
-            size: 13,
-            color: color ?? defaultColor,
-          ),
+          child: Icon(icon, size: 13, color: color ?? defaultColor),
         ),
       ),
     );
